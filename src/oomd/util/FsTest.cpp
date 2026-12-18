@@ -242,6 +242,58 @@ TEST_F(FsTest, ReadFile) {
   ASSERT_EQ(openat_lines, lines);
 }
 
+TEST_F(FsTest, ReadFdLinesAcrossBuffers) {
+  const auto path = fixture_.fsDataDir() + "/line_reader";
+  const std::string longLine(9000, 'x');
+  const std::string binaryLine("a\0b", 3);
+  Fixture::materialize(
+      Fixture::makeDir(
+          path,
+          {Fixture::makeFile("empty", ""),
+           Fixture::makeFile("terminated", longLine + "\n\n"),
+           Fixture::makeFile(
+               "partial", binaryLine + "\n" + longLine + "\ntail")}));
+  auto dir = ASSERT_SYS_OK(Fs::DirFd::open(path));
+  EXPECT_THAT(
+      ASSERT_SYS_OK(Fs::readFileByLine(Fs::Fd::openat(dir, "empty"))),
+      IsEmpty());
+  EXPECT_THAT(
+      ASSERT_SYS_OK(Fs::readFileByLine(Fs::Fd::openat(dir, "terminated"))),
+      ElementsAre(longLine, ""));
+  auto fd = ASSERT_SYS_OK(Fs::Fd::openat(dir, "partial"));
+  const int rawFd = fd.fd();
+  const auto lines = ASSERT_SYS_OK(Fs::readFileByLine(std::move(fd)));
+  EXPECT_THAT(lines, ElementsAre(binaryLine, longLine, "tail"));
+  EXPECT_EQ(::fcntl(rawFd, F_GETFD), -1);
+  EXPECT_EQ(errno, EBADF);
+}
+
+TEST_F(FsTest, ReadFdLinesPreservesFinalCString) {
+  const auto path = fixture_.fsDataDir() + "/nul_tail";
+  const std::string line("a\0b", 3);
+  Fixture::materialize(
+      Fixture::makeDir(path, {Fixture::makeFile("data", line + "\n" + line)}));
+  auto dir = ASSERT_SYS_OK(Fs::DirFd::open(path));
+  const auto lines =
+      ASSERT_SYS_OK(Fs::readFileByLine(Fs::Fd::openat(dir, "data")));
+  EXPECT_THAT(lines, ElementsAre(line, "a"));
+}
+
+TEST_F(FsTest, ReadFdLinesReturnsErrorAfterPartialRead) {
+  int pipeFds[2];
+  ASSERT_EQ(::pipe2(pipeFds, O_NONBLOCK), 0);
+  Fs::Fd reader(pipeFds[0]);
+  Fs::Fd writer(pipeFds[1]);
+  ASSERT_EQ(::write(writer.fd(), "1\n2", 3), 3);
+
+  // The writer is still open, so the second read fails rather than seeing EOF.
+  auto lines = Fs::readFileByLine(std::move(reader));
+  ASSERT_FALSE(lines);
+  EXPECT_EQ(lines.error().code().value(), EAGAIN);
+  EXPECT_EQ(::fcntl(pipeFds[0], F_GETFD), -1);
+  EXPECT_EQ(errno, EBADF);
+}
+
 TEST_F(FsTest, ReadFileBad) {
   auto file = fixture_.fsDataDir() + "/ksldjfksdlfdsjf";
   EXPECT_FALSE(Fs::readFileByLine(file));

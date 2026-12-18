@@ -36,7 +36,6 @@
 #include <string_view>
 #include <utility>
 
-#include "oomd/include/Assert.h"
 #include "oomd/util/ScopeGuard.h"
 #include "oomd/util/Util.h"
 
@@ -304,34 +303,41 @@ SystemMaybe<std::vector<std::string>> Fs::readFileByLine(
 }
 
 SystemMaybe<std::vector<std::string>> Fs::readFileByLine(Fd&& fd) {
-  auto fp = ::fdopen(std::move(fd).fd(), "r");
-  if (fp == nullptr) {
-    return SYSTEM_ERROR(errno);
-  }
-  std::vector<std::string> v;
-  char* line = nullptr;
-  size_t len = 0;
-  ssize_t read;
-  errno = 0;
+  Fd file(std::move(fd));
+  std::vector<std::string> lines;
+  std::string partial;
+  char buf[4096];
+  while (true) {
+    const auto n = ::read(file.fd(), buf, sizeof(buf));
+    if (n < 0) {
+      return SYSTEM_ERROR(errno);
+    }
+    if (n == 0) {
+      break;
+    }
 
-  OOMD_SCOPE_EXIT {
-    ::free(line);
-    ::fclose(fp);
-  };
-  while ((read = ::getline(&line, &len, fp)) != -1) {
-    OCHECK(line != nullptr);
-    if (read > 0 && line[read - 1] == '\n') {
-      v.emplace_back(line, read - 1);
-    } else {
-      v.emplace_back(line);
+    std::string_view chunk(buf, static_cast<size_t>(n));
+    while (!chunk.empty()) {
+      const auto end = chunk.find('\n');
+      if (end == std::string_view::npos) {
+        partial.append(chunk);
+        break;
+      }
+      if (partial.empty()) {
+        lines.emplace_back(chunk.substr(0, end));
+      } else {
+        partial.append(chunk.substr(0, end));
+        lines.push_back(std::move(partial));
+        partial.clear();
+      }
+      chunk.remove_prefix(end + 1);
     }
   }
-
-  // Error when reading file, and thus content might be corrupted
-  if (errno) {
-    return SYSTEM_ERROR(errno);
+  if (!partial.empty()) {
+    // As with getline, an unterminated final line was read as a C string.
+    lines.emplace_back(partial.c_str());
   }
-  return v;
+  return lines;
 }
 
 SystemMaybe<Unit> Fs::checkExistAt(const DirFd& dirfd, const char* name) {
